@@ -1,34 +1,83 @@
-// Termark UI 补丁 v2:等长原位修改 app.asar 内的渲染 bundle,不重打包
-// 用法: node termark-ui-patch.js  (需先完全退出 Termark)
-// 原理: 解析 asar 头 → 定位 bundle 数据偏移 → 等长替换(空格填充) → 原位写回
+// Termark UI 补丁 v3:等长原位修改 app.asar 内的渲染 bundle,不重打包
+// 用法: node termark-ui-patch.js [app.asar 路径] [--check bundle.js]
+// 原理: 解析 asar 头 → 自动发现 bundle(index.html 的 script src)→ 正则等长替换(空格填充)→ 原位写回
+// 通用性: 模式不写死压缩变量名(t/e/Z/M9/H 等),仅锚定源码字面量(字符串、className、属性名),
+//         只要厂商不改授权相关源码写法,跨版本可直接命中;逻辑变化则匹配数不符,安全中止不写入。
 const fs = require('fs');
 const path = require('path');
 
-const ASAR = path.join(__dirname, 'app.asar');
+// asar 定位:命令行显式路径 > 脚本同目录 > 默认安装目录
+let ASAR = process.argv.find(a => a.toLowerCase().endsWith('.asar'));
+if (!ASAR) {
+  ASAR = path.join(__dirname, 'app.asar');
+  if (!fs.existsSync(ASAR)) ASAR = 'D:\\Program Files\\Termark\\resources\\app.asar';
+}
 
-// 等长替换表:to 不足 from 长度时用空格填充(JS 语法与渲染均安全)
+// 压缩标识符通配(单字符到多字符均覆盖)
+const V = '[A-Za-z_$][\\w$]*';
+// 正则字面量转义:源码字符串直接嵌入模式时,避免 [ ] . 等被当作元字符
+const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const B = m => Buffer.byteLength(m, 'utf8');
+
+// 等长替换表:to 为字符串或 (match,...groups)=>string;不足 from 字节长度时用空格填充
 const PATCHES = [
+  // === 授权状态硬编码 ===
+  { name: 'useAuth: isLicensed 恒为 true',
+    re: new RegExp(`isLicensed:${V}\\.data\\?\\.licensed===!0`),
+    to: 'isLicensed:!0' },
   // === 侧栏激活状态 ===
-  { name: 'sidebar: isLicensed 分支', from: 'f=d.data?.source===`offline`', to: 'f=u', padAfter: true },
-  { name: 'sidebar: permanent 类型', from: 't=e.type===`permanent`||e.type===`founder`', to: 't=!0', padAfter: true },
-  { name: 'sidebar: 永久授权标签', from: 'i=M9(!0,e.type,e.expiresAt??0,r.language,n)', to: 'i=M9(!0,`permanent`,0,r.language,n)', padAfter: true },
+  { name: 'sidebar: 激活分支恒为真',
+    re: new RegExp(String.raw`(${V})=${V}\.data\?\.source===` + '`offline`'),
+    to: (m, g1) => `${g1}=!0` },
+  { name: 'sidebar: permanent 类型',
+    re: new RegExp(String.raw`(${V})=${V}\.type===` + '`permanent`' + String.raw`\|\|${V}\.type===` + '`founder`'),
+    to: (m, g1) => `${g1}=!0` },
+  { name: 'sidebar: 永久授权标签',
+    re: new RegExp(String.raw`(${V})=(${V})\(!0,${V}\.type,${V}\.expiresAt\?\?0,(${V})\.language,(${V})\)`),
+    to: (m, g1, g2, g3, g4) => `${g1}=${g2}(!0,` + '`permanent`' + `,0,${g3}.language,${g4})` },
   // === 移除 PRO 徽标(模板内联) ===
-  { name: 'dropdown label (o)', from: '${e.authType===`sshAgent`?` · ${o(`common.license.badge`)}`:``}', to: '${``}', padAfter: true },
-  { name: 'dropdown label (a) #1/#2', from: '${e.authType===`sshAgent`?` · ${a(`common.license.badge`)}`:``}', to: '${``}', expect: 2, padAfter: true },
-  { name: 'dropdown label (r)', from: '${e.authType===`sshAgent`?` · ${r(`common.license.badge`)}`:``}', to: '${``}', padAfter: true },
+  { name: 'dropdown label · PRO',
+    re: new RegExp(String.raw`\$\{${V}\.authType===` + '`sshAgent`' + String.raw`\?\` · \$\{${V}\(\`common\.license\.badge\`\)\}\`:\`\`\}`),
+    to: '${``}', expect: 4 },
   // === 移除 PRO 徽标(JSX 元素) ===
-  { name: 'ssh agent button badge (ml-auto)', from: ',(0,Z.jsx)(`span`,{className:`ml-auto rounded bg-muted px-1 text-[10px] font-semibold text-muted-foreground`,children:a(`common.license.badge`)})', to: '', padAfter: true },
-  { name: 'ssh agent button badge (compact)', from: ',(0,Z.jsx)(`span`,{className:`rounded bg-muted px-1 text-[10px] font-semibold text-muted-foreground`,children:e(`common.license.badge`)})', to: '', padAfter: true },
-  { name: 'ssh agent tab suffix', from: ' · ${e(`common.license.badge`)} (${H.length})', to: ' (${H.length})', padAfter: true },
-  { name: 'generic " · PRO" suffix', from: ' · ${e(`common.license.badge`)}', to: '', expect: 4, padAfter: true },
-  { name: 'recording toggle badge', from: ',(0,Z.jsx)(`span`,{className:`rounded bg-primary/10 px-1 text-[10px] font-semibold text-primary`,children:e(`common.license.badge`)})', to: '', padAfter: true },
-  { name: 'cloud sync title accessory', from: 'titleAccessory:(0,Z.jsx)(`span`,{className:`rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-semibold text-primary`,children:e(`common.license.badge`)})', to: 'titleAccessory:null', padAfter: true },
-  { name: 'settings nav badge', from: 'n.requiresLicense&&(0,Z.jsx)(`span`,{className:`shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-primary`,children:r(`common.license.badge`)})', to: '!1', padAfter: true },
+  { name: 'ssh agent button badge (ml-auto)',
+    re: new RegExp(String.raw`,\(0,${V}\.jsx\)\(\`span\`,\{className:` + esc('`ml-auto rounded bg-muted px-1 text-[10px] font-semibold text-muted-foreground`') + String.raw`,children:${V}\(\`common\.license\.badge\`\)\}\)`),
+    to: '' },
+  { name: 'ssh agent button badge (compact)',
+    re: new RegExp(String.raw`,\(0,${V}\.jsx\)\(\`span\`,\{className:` + esc('`rounded bg-muted px-1 text-[10px] font-semibold text-muted-foreground`') + String.raw`,children:${V}\(\`common\.license\.badge\`\)\}\)`),
+    to: '' },
+  // 先移除 `(${x.length})` 前的 ` · PRO`,剩余的由 generic 处理
+  { name: 'ssh agent tab suffix',
+    re: new RegExp(' · ' + String.raw`\$\{${V}\(\`common\.license\.badge\`\)\}(?= \(\$\{${V}\.length\}\))`),
+    to: '' },
+  { name: 'generic " · PRO" suffix',
+    re: new RegExp(' · ' + String.raw`\$\{${V}\(\`common\.license\.badge\`\)\}`),
+    to: '', expect: 4 },
+  { name: 'recording toggle badge',
+    re: new RegExp(String.raw`,\(0,${V}\.jsx\)\(\`span\`,\{className:` + esc('`rounded bg-primary/10 px-1 text-[10px] font-semibold text-primary`') + String.raw`,children:${V}\(\`common\.license\.badge\`\)\}\)`),
+    to: '' },
+  { name: 'cloud sync titleAccessory',
+    re: new RegExp(String.raw`titleAccessory:\(0,${V}\.jsx\)\(\`span\`,\{className:` + esc('`rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-semibold text-primary`') + String.raw`,children:${V}\(\`common\.license\.badge\`\)\}\)`),
+    to: 'titleAccessory:null' },
+  { name: 'settings nav badge',
+    re: new RegExp(String.raw`(${V})\.requiresLicense&&\(0,${V}\.jsx\)\(\`span\`,\{className:` + esc('`shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-primary`') + String.raw`,children:${V}\(\`common\.license\.badge\`\)\}\)`),
+    to: (m, g1) => `${g1}&&(!1)` },
 ];
 
+// 已应用标记:isLicensed 补丁后跟一段填充空格(不会与未打补丁的构建产物撞车)
+const APPLIED_MARK = /isLicensed:!0 {6,}/;
+
 // --- 解析 asar 头 ---
+// --check <bundle.js>: 干跑模式,只对提取出的 bundle 验证补丁,不写回
+const checkIdx = process.argv.indexOf('--check');
+const checkFile = checkIdx !== -1 ? process.argv[checkIdx + 1] : null;
+let buf, fileOff, bundle;
+if (checkFile) {
+  bundle = fs.readFileSync(checkFile, 'utf8');
+  console.log(`[*] 干跑模式: ${checkFile}`);
+} else {
 // 实测格式: [4][headerSize][picklePayload][jsonLen][json...][data]
-const buf = fs.readFileSync(ASAR);
+buf = fs.readFileSync(ASAR);
 if (buf.readUInt32LE(0) !== 4) { console.error('[!] 非标准 asar 头'); process.exit(1); }
 const headerSize = buf.readUInt32LE(4); // 数据区起始 = 8 + headerSize
 const jsonLen = buf.readUInt32LE(12);
@@ -72,40 +121,48 @@ if (!bundleInfo) {
   console.error('    新版本结构可能已变化,请重新分析。');
   process.exit(1);
 }
-const fileOff = dataStart + parseInt(bundleInfo.node.offset, 10);
-const fileSize = bundleInfo.node.size;
-console.log(`[*] 渲染主 bundle: ${bundleInfo.prefix}${bundleInfo.name} @asar+0x${fileOff.toString(16)}, size=${fileSize}`);
-const bundle = buf.slice(fileOff, fileOff + fileSize).toString('utf8');
+fileOff = dataStart + parseInt(bundleInfo.node.offset, 10);
+console.log(`[*] 渲染主 bundle: ${bundleInfo.prefix}${bundleInfo.name} @asar+0x${fileOff.toString(16)}, size=${bundleInfo.node.size}`);
+bundle = buf.slice(fileOff, fileOff + bundleInfo.node.size).toString('utf8');
+}
+
+// --- 幂等检测 ---
+if (APPLIED_MARK.test(bundle)) {
+  console.log('\n[✓] 检测到补丁标记,UI 补丁已生效,无需修改。');
+  process.exit(0);
+}
 
 // --- 应用等长替换 ---
 let s = bundle;
 let applied = 0;
-let newly = 0;
 for (const p of PATCHES) {
-  const count = s.split(p.from).length - 1;
+  const re = new RegExp(p.re.source, p.re.flags.includes('g') ? p.re.flags : p.re.flags + 'g');
+  const matches = [...s.matchAll(re)];
   const expect = p.expect || 1;
-  // 按 UTF-8 字节长度补齐(模式中的 · 等符号占 2 字节,字符数校验会少写导致尾部残留)
-  const padLen = Buffer.byteLength(p.from, 'utf8') - Buffer.byteLength(p.to, 'utf8');
-  const pad = ' '.repeat(padLen);
-  const alreadyDone = count === 0 && s.includes(p.to + pad);
-  if (alreadyDone) { console.log(`[=] ${p.name}: 已应用,跳过`); applied++; continue; }
-  if (count !== expect) {
-    console.error(`[!] ${p.name}: 匹配 ${count} 次(期望 ${expect}),中止`);
+  if (matches.length !== expect) {
+    console.error(`[!] ${p.name}: 匹配 ${matches.length} 次(期望 ${expect}),中止`);
     console.error('    若刚升级了 Termark,说明新版本代码结构已变化,需要重新分析定位模式。');
     process.exit(1);
   }
-  s = s.split(p.from).join(p.to + pad);
-  console.log(`[+] ${p.name}: ×${count}`);
+  // 按 UTF-8 字节长度补空格(模式中的 · 等符号占 2 字节,按字符数补齐会少写导致尾部残留)
+  s = s.replace(re, (...args) => {
+    const m = args[0];
+    const groups = args.slice(1, args.length - 2);
+    const to = typeof p.to === 'function' ? p.to(m, ...groups) : p.to;
+    const pad = B(m) - B(to);
+    if (pad < 0) { console.error(`[!] ${p.name}: 替换串比原串长,中止`); process.exit(1); }
+    return to + ' '.repeat(pad);
+  });
+  console.log(`[+] ${p.name}: ×${matches.length}`);
   applied++;
-  newly++;
 }
-if (newly === 0) {
-  console.log(`\n[✓] 全部 ${applied} 处补丁均已生效,无需修改。`);
-  process.exit(0);
-}
-if (Buffer.byteLength(s, 'utf8') !== Buffer.byteLength(bundle, 'utf8')) {
+if (B(s) !== B(bundle)) {
   console.error('[!] 字节等长校验失败,中止');
   process.exit(1);
+}
+if (checkFile) {
+  console.log(`\n[✓] 干跑通过: ${applied}/${PATCHES.length} 全部匹配,等长校验 OK,未写入。`);
+  process.exit(0);
 }
 
 // --- 原位写回 ---
@@ -119,6 +176,6 @@ try {
 }
 fs.copyFileSync(ASAR, ASAR + '.bak'); // 备份当前版本(若已是原版则等价于原版备份)
 const fd = fs.openSync(ASAR, 'r+');
-fs.writeSync(fd, Buffer.from(s, 'utf8'), 0, Buffer.byteLength(s, 'utf8'), fileOff);
+fs.writeSync(fd, Buffer.from(s, 'utf8'), 0, B(s), fileOff);
 fs.closeSync(fd);
-console.log(`\n[✓] 完成 ${applied}/${PATCHES.length},原位写入完成。启动 Termark 生效。`);
+console.log(`\n[✓] 完成 ${applied}/${PATCHES.length},原位写入 app.asar。启动 Termark 生效。`);
